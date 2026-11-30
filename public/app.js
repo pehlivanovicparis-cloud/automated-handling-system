@@ -46,14 +46,74 @@ function toast(msg, kind) {
   setTimeout(() => el.remove(), 4500);
 }
 
+// ------------------------------------------------------------ passphrase prompt
+// Promise-based password prompt for API 401s. The entered value is kept
+// in sessionStorage only (never localStorage, never a URL, never
+// logged), the input is a password field with no plaintext echo, Escape
+// cancels, and the overlay is dismissed and the input cleared afterwards.
+let passphraseResolve = null;
+let passphrasePromise = null;
+function askPassphrase() {
+  if (passphrasePromise) return passphrasePromise;
+  const input = $('#passphraseInput');
+  input.value = '';
+  $('#passphraseDialog').hidden = false;
+  input.focus();
+  passphrasePromise = new Promise((resolve) => { passphraseResolve = resolve; });
+  return passphrasePromise;
+}
+function closePassphrase(result) {
+  const input = $('#passphraseInput');
+  const value = result ? input.value : null;
+  input.value = '';
+  $('#passphraseDialog').hidden = true;
+  if (!passphraseResolve) return;
+  const resolve = passphraseResolve;
+  passphraseResolve = null;
+  passphrasePromise = null;
+  resolve(value);
+}
+$('#passphraseOk').addEventListener('click', () => closePassphrase(true));
+$('#passphraseCancel').addEventListener('click', () => closePassphrase(false));
+$('#passphraseInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') closePassphrase(true);
+  else if (e.key === 'Escape') closePassphrase(false);
+});
+
+// The single fetch call site for all /api/* traffic. Every caller goes
+// through this helper; no other fetch exists in this file.
 async function api(path, options) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
+  return apiWithAuth(path, options, false);
+}
+async function apiWithAuth(path, options, retried) {
+  const opts = options || {};
+  const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  const stored = sessionStorage.getItem('appPassphrase');
+  if (stored) headers['x-app-passphrase'] = stored;
+  const res = await fetch(path, { ...opts, headers });
   const text = await res.text();
   let body = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = text; }
+  if (res.status === 401 && !retried) {
+    const entered = await askPassphrase();
+    if (entered === null) {
+      const err = new Error((body && body.error) || 'Request failed (401)');
+      err.status = res.status;
+      err.body = body;
+      throw err;
+    }
+    if (entered) sessionStorage.setItem('appPassphrase', entered);
+    return apiWithAuth(path, options, true);
+  }
+  if (res.status === 503) {
+    // Passphrase not configured on the server: surface the server's
+    // exact message. Callers display it through the existing toast /
+    // status mechanism via the thrown error's message.
+    const err = new Error((body && body.error) || 'passphrase not configured');
+    err.status = res.status;
+    err.body = body;
+    throw err;
+  }
   if (!res.ok) {
     const err = new Error((body && body.error) || `Request failed (${res.status})`);
     err.status = res.status;
@@ -465,6 +525,7 @@ document.addEventListener('keydown', (e) => {
     $('#search').focus();
   }
   if (e.key === 'Escape') {
+    if (!$('#passphraseDialog').hidden) closePassphrase(false);
     if (!$('#confirmDialog').hidden) closeConfirm(false);
     if (!$('#formDialog').hidden) closeForm();
   }

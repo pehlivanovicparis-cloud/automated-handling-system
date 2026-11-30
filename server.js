@@ -6,6 +6,7 @@
 'use strict';
 
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -127,18 +128,27 @@ function sendText(res, status, body, type) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let raw = '';
+    let overflowed = false;
     req.on('data', (chunk) => {
+      if (overflowed) return; // discard the rest after overflow
       raw += chunk;
       if (raw.length > 1_000_000) {
-        req.destroy();
+        // Same 1,000,000-char limit and same 'body too large' rejection
+        // as before, but the excess is drained instead of destroying
+        // the request: req.destroy() also destroys the socket, so the
+        // 413 response could never reach the client (proven ECONNRESET).
+        overflowed = true;
+        raw = '';
         reject(new Error('body too large'));
+        req.resume();
       }
     });
     req.on('end', () => {
+      if (overflowed) return;
       if (!raw) return resolve({});
       try { resolve(JSON.parse(raw)); } catch (e) { reject(new Error('invalid JSON')); }
     });
-    req.on('error', reject);
+    req.on('error', (err) => { if (!overflowed) reject(err); });
   });
 }
 
@@ -205,12 +215,113 @@ function exportMarkdown() {
   return lines.join('\n');
 }
 
+// ---------------------------------------------------------------- security
+// Security headers, set on every response (including guard responses)
+// so local runs match the production headers declared in vercel.json.
+// CSP: verified clean 2026-11-24 — single external app.js, no inline
+// <script> blocks, no inline event handlers, no eval/new Function, no
+// javascript: URLs, no external URLs; state is rendered via innerHTML
+// with escaped values only. See README for the verification notes.
+const CSP_VALUE = "default-src 'self'; script-src 'self'";
+function setSecurityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Content-Security-Policy', CSP_VALUE);
+}
+
+function sha256(value) {
+  return crypto.createHash('sha256').update(value, 'utf8').digest();
+}
+
+function clientIp(req) {
+  const forwarded = req.headers ? req.headers['x-forwarded-for'] : undefined;
+  let ip = '';
+  if (typeof forwarded === 'string' && forwarded) ip = forwarded.split(',')[0].trim();
+  else if (Array.isArray(forwarded) && forwarded.length) ip = String(forwarded[0]).split(',')[0].trim();
+  if (!ip && req.socket && req.socket.remoteAddress) ip = String(req.socket.remoteAddress);
+  if (!ip) ip = 'unknown';
+  const clean = ip.replace(/[^A-Za-z0-9.:_\-]/g, '_').slice(0, 64);
+  return clean || 'unknown';
+}
+
+const WRITE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
+
+// Writes-only rate limit: 60 writes per fixed 60-second window per IP.
+// Counter key rl:<window>:<ip> holds JSON {count} via store.getRaw/setRaw
+// (KV-backed in KV mode, module-level in-memory Map in file mode).
+// Orphaned old-window keys are acceptable and are never cleaned up.
+// A counter-store failure fails open (the request is allowed).
+async function checkRateLimit(req, res) {
+  const windowId = Math.floor(Date.now() / 60000);
+  const key = 'rl:' + windowId + ':' + clientIp(req);
+  try {
+    const raw = await store.getRaw(key);
+    let count = 0;
+    if (raw !== null && raw !== undefined) {
+      try { count = JSON.parse(raw).count || 0; } catch { count = 0; }
+    }
+    if (count >= 60) {
+      sendJson(res, 429, { ok: false, error: 'rate limited' });
+      return false;
+    }
+    await store.setRaw(key, JSON.stringify({ count: count + 1 }));
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+// Passphrase gate + rate limit, the single choke point for /api/*.
+// APP_PASSPHRASE is read from process.env on EVERY request (never
+// cached, never a file/seed/default value) and never logged. Checked
+// BEFORE the rate limit so unauthenticated requests consume no budget,
+// and before any state read or write. When set, every /api/* request
+// must carry x-app-passphrase equal to it (SHA-256 + timingSafeEqual,
+// so unequal lengths are safe). When unset, GETs are allowed and all
+// writes get 503. Returns false when a guard response was already sent.
+async function enforceApiGuard(req, res, method) {
+  const configured = process.env.APP_PASSPHRASE;
+  if (configured) {
+    const supplied = req.headers ? req.headers['x-app-passphrase'] : undefined;
+    if (typeof supplied !== 'string' || !crypto.timingSafeEqual(sha256(supplied), sha256(configured))) {
+      sendJson(res, 401, { ok: false, error: 'unauthorized' });
+      return false;
+    }
+  } else if (WRITE_METHODS.has(method)) {
+    sendJson(res, 503, { ok: false, error: 'passphrase not configured' });
+    return false;
+  }
+  if (WRITE_METHODS.has(method)) return checkRateLimit(req, res);
+  return true;
+}
+
+// Field length limits (Lab HQ pattern): long free text <= 8000 chars,
+// labels/names <= 200 chars, short ids/refs <= 60 chars. Existing
+// validation is unchanged; these caps only add missing upper bounds.
+const MAX_LONG_TEXT = 8000;
+const MAX_LABEL_TEXT = 200;
+const MAX_SHORT_TEXT = 60;
+function tooLong(value, max) {
+  return typeof value === 'string' && value.length > max;
+}
+
 // ---------------------------------------------------------------- routing
 async function handle(req, res) {
-  await ensureDb();
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
   const method = req.method;
+
+  setSecurityHeaders(res);
+
+  // Guard first: /api/* only (static assets unaffected), before any
+  // state read or write. Non-API paths skip the guard entirely.
+  if (pathname.startsWith('/api/')) {
+    if (!(await enforceApiGuard(req, res, method))) return;
+  }
+
+  await ensureDb();
 
   // --- reads
   if (method === 'GET' && pathname === '/api/dashboard') return sendJson(res, 200, dashboard());
@@ -235,9 +346,10 @@ async function handle(req, res) {
 
   // --- decisions
   if (method === 'POST' && pathname === '/api/decisions') {
-    const b = await readBody(req).catch(() => null);
-    if (!b) return sendJson(res, 400, { error: 'invalid JSON' });
+    const b = await readBody(req);
     if (!b.title || typeof b.title !== 'string') return sendJson(res, 400, { error: 'title is required' });
+    if (tooLong(b.title, MAX_LABEL_TEXT)) return sendJson(res, 400, { error: 'title is too long' });
+    if (tooLong(b.context, MAX_LONG_TEXT)) return sendJson(res, 400, { error: 'context is too long' });
     if (!requireProject(b.projectId, res)) return;
     const urgency = URGENCIES.includes(b.urgency) ? b.urgency : 'medium';
     const dec = {
@@ -258,8 +370,7 @@ async function handle(req, res) {
   }
   const resolveMatch = pathname.match(/^\/api\/decisions\/(\d+)\/resolve$/);
   if (method === 'POST' && resolveMatch) {
-    const b = await readBody(req).catch(() => null);
-    if (!b) return sendJson(res, 400, { error: 'invalid JSON' });
+    const b = await readBody(req);
     const dec = db.decisions.find((d) => d.id === Number(resolveMatch[1]));
     if (!dec) return sendJson(res, 404, { error: 'decision not found' });
     if (!DECISION_STATUSES.includes(b.status)) {
@@ -280,8 +391,7 @@ async function handle(req, res) {
   }
   const deleteDecMatch = pathname.match(/^\/api\/decisions\/(\d+)\/delete$/);
   if (method === 'POST' && deleteDecMatch) {
-    const b = await readBody(req).catch(() => null);
-    if (!b) return sendJson(res, 400, { error: 'invalid JSON' });
+    const b = await readBody(req);
     // Two-step confirm: the first call without confirm:true is refused.
     if (b.confirm !== true) {
       return sendJson(res, 409, { error: 'deletion needs confirmation', needsConfirm: true });
@@ -296,9 +406,12 @@ async function handle(req, res) {
 
   // --- automations
   if (method === 'POST' && pathname === '/api/automations') {
-    const b = await readBody(req).catch(() => null);
-    if (!b) return sendJson(res, 400, { error: 'invalid JSON' });
+    const b = await readBody(req);
     if (!b.name || typeof b.name !== 'string') return sendJson(res, 400, { error: 'name is required' });
+    if (tooLong(b.name, MAX_LABEL_TEXT)) return sendJson(res, 400, { error: 'name is too long' });
+    if (tooLong(b.kind, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'kind is too long' });
+    if (tooLong(b.schedule, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'schedule is too long' });
+    if (tooLong(b.detail, MAX_LONG_TEXT)) return sendJson(res, 400, { error: 'detail is too long' });
     if (!requireProject(b.projectId, res)) return;
     if (b.projectId === undefined || b.projectId === null || b.projectId === '') {
       return sendJson(res, 400, { error: 'projectId is required' });
@@ -320,10 +433,13 @@ async function handle(req, res) {
   }
   const autoMatch = pathname.match(/^\/api\/automations\/(\d+)$/);
   if (method === 'PUT' && autoMatch) {
-    const b = await readBody(req).catch(() => null);
-    if (!b) return sendJson(res, 400, { error: 'invalid JSON' });
+    const b = await readBody(req);
     const a = db.automations.find((x) => x.id === Number(autoMatch[1]));
     if (!a) return sendJson(res, 404, { error: 'automation not found' });
+    if (tooLong(b.name, MAX_LABEL_TEXT)) return sendJson(res, 400, { error: 'name is too long' });
+    if (tooLong(b.kind, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'kind is too long' });
+    if (tooLong(b.schedule, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'schedule is too long' });
+    if (tooLong(b.detail, MAX_LONG_TEXT)) return sendJson(res, 400, { error: 'detail is too long' });
     if (b.projectId !== undefined && !requireProject(b.projectId, res)) return;
     if (typeof b.name === 'string' && b.name.trim()) a.name = b.name.trim();
     if (typeof b.kind === 'string') a.kind = b.kind;
@@ -352,9 +468,15 @@ async function handle(req, res) {
 
   // --- projects
   if (method === 'POST' && pathname === '/api/projects') {
-    const b = await readBody(req).catch(() => null);
-    if (!b) return sendJson(res, 400, { error: 'invalid JSON' });
+    const b = await readBody(req);
     if (!b.name || typeof b.name !== 'string') return sendJson(res, 400, { error: 'name is required' });
+    if (tooLong(b.name, MAX_LABEL_TEXT)) return sendJson(res, 400, { error: 'name is too long' });
+    if (tooLong(b.slug, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'slug is too long' });
+    if (tooLong(b.summary, MAX_LONG_TEXT)) return sendJson(res, 400, { error: 'summary is too long' });
+    if (tooLong(b.detail, MAX_LONG_TEXT)) return sendJson(res, 400, { error: 'detail is too long' });
+    if (tooLong(b.metricLabel, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'metricLabel is too long' });
+    if (tooLong(b.metricValue, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'metricValue is too long' });
+    if (tooLong(b.sourceDate, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'sourceDate is too long' });
     const status = PROJECT_STATUSES.includes(b.status) ? b.status : 'idle';
     const slug = (typeof b.slug === 'string' && b.slug.trim())
       ? b.slug.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-')
@@ -380,10 +502,15 @@ async function handle(req, res) {
   }
   const projMatch = pathname.match(/^\/api\/projects\/(\d+)$/);
   if (method === 'PUT' && projMatch) {
-    const b = await readBody(req).catch(() => null);
-    if (!b) return sendJson(res, 400, { error: 'invalid JSON' });
+    const b = await readBody(req);
     const p = findProject(Number(projMatch[1]));
     if (!p) return sendJson(res, 404, { error: 'project not found' });
+    if (tooLong(b.name, MAX_LABEL_TEXT)) return sendJson(res, 400, { error: 'name is too long' });
+    if (tooLong(b.summary, MAX_LONG_TEXT)) return sendJson(res, 400, { error: 'summary is too long' });
+    if (tooLong(b.detail, MAX_LONG_TEXT)) return sendJson(res, 400, { error: 'detail is too long' });
+    if (tooLong(b.metricLabel, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'metricLabel is too long' });
+    if (tooLong(b.metricValue, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'metricValue is too long' });
+    if (tooLong(b.sourceDate, MAX_SHORT_TEXT)) return sendJson(res, 400, { error: 'sourceDate is too long' });
     if (typeof b.name === 'string' && b.name.trim()) p.name = b.name.trim();
     if (b.status !== undefined) {
       if (!PROJECT_STATUSES.includes(b.status)) {
@@ -424,9 +551,9 @@ async function handle(req, res) {
 
   // --- activity
   if (method === 'POST' && pathname === '/api/activity') {
-    const b = await readBody(req).catch(() => null);
-    if (!b) return sendJson(res, 400, { error: 'invalid JSON' });
+    const b = await readBody(req);
     if (!b.text || typeof b.text !== 'string') return sendJson(res, 400, { error: 'text is required' });
+    if (tooLong(b.text, MAX_LONG_TEXT)) return sendJson(res, 400, { error: 'text is too long' });
     if (!requireProject(b.projectId, res)) return;
     addActivity(b.projectId, b.text.trim());
     await saveData(db);
@@ -442,7 +569,18 @@ async function handle(req, res) {
 function handler(req, res) {
   handle(req, res).catch((err) => {
     console.error(err);
-    if (!res.headersSent) sendJson(res, 500, { error: 'internal error' });
+    if (res.headersSent) return;
+    // Central body-error mapping: readBody rejects with 'body too large'
+    // (over the unchanged 1,000,000-char limit) or 'invalid JSON'; both
+    // are mapped here so no route needs its own error translation.
+    try { setSecurityHeaders(res); } catch { /* headers already sent */ }
+    if (err && err.message === 'body too large') {
+      sendJson(res, 413, { ok: false, error: 'body too large' });
+    } else if (err && err.message === 'invalid JSON') {
+      sendJson(res, 400, { error: 'invalid JSON' });
+    } else {
+      sendJson(res, 500, { error: 'internal error' });
+    }
   });
 }
 

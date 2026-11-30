@@ -41,3 +41,12 @@ While stopping my second test server I ran `pkill -f "node server.js"` — an ov
 1) Goal hit? Yes — full v2.0 feature set reproduced from the live probe, smoke-tested end to end, pushed.
 2) Tools right? Yes — artifact probe for exact seed, stdlib-only Node, GitHub CLI per the snapshot-push guide.
 3) Waste — what I'd skip next time? The over-broad `pkill` (see incident); also the first server stop via `process.kill` needed two attempts — capture the PID at spawn and kill it directly.
+
+## 2026-11-24 hardening (local only — not pushed or deployed by this pass)
+
+- Passphrase gate + writes-only rate limit (60/fixed 60s window/IP) at the top of `handle()` in `server.js`, before any state read/write and before the rate limit; env var `APP_PASSPHRASE` read per request, SHA-256 + `timingSafeEqual`; 401/503/429 bodies use the exact `{ok:false,error:...}` shapes. Unset: GETs allowed, writes 503.
+- `lib/store.js`: added `getRaw`/`setRaw` (KV REST in KV mode, module-level in-memory Map in file mode) for rate-limit counters; orphaned old-window keys left in place; counter failure fails open.
+- Body cap kept at 1,000,000 chars in `readBody`; oversize now drains instead of `req.destroy()` (destroy killed the socket, so the 413 could never reach the client — proven ECONNRESET), and the central handler catch maps the rejection to `413 {ok:false,error:'body too large'}` and invalid JSON to 400. Field caps added (labels ≤200, short refs ≤60, long free text ≤8000); all prior validation unchanged.
+- Security headers (incl. CSP `default-src 'self'; script-src 'self'`, verified clean: one external script, no inline scripts/handlers/eval/external URLs) in both `server.js` and `vercel.json`.
+- Client: single `api()` helper attaches `x-app-passphrase` from `sessionStorage`; 401 shows a password-prompt modal (Escape cancels, input cleared, overlay dismissed) and retries exactly once; 503 surfaces `passphrase not configured` via toast. New passphrase dialog markup in `public/index.html` reusing the existing dialog styles.
+- Tests: `tests/smoke-tests.js` (13 passed) + `tests/guard-tests.js` (45 passed, incl. Node `vm` harness driving the real `app.js` through 401→prompt→retry, Escape-cancel, and 503 cases) — `npm test`: 58 passed, 0 failed. `node --check` clean on every edited JS file. No-secret sweep: 0 hits. `data/data.json` snapshotted before testing and restored byte-identical afterwards (sha256 `fece99a4…c4cbc6` before and after). No push, deploy, env change, or sibling-directory touch; live verification left to the parent.
